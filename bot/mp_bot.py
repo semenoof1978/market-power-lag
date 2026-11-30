@@ -1055,7 +1055,7 @@ def quotes_from_photo(file_id):
 
 def incoming(state):
     """chat_id из первого сообщения, «статус», «купить по 154,83», «продать по 153,29», «сброс»."""
-    res = {"asked": False, "buy": None, "sell": None, "quote_off": False, "trades": [], "help": False, "list": False, "journal": False, "notes": []}
+    res = {"asked": False, "buy": None, "sell": None, "quote_off": False, "trades": [], "help": False, "list": False, "journal": False, "export": False, "notes": []}
     try:
         upd = tg("getUpdates", offset=state.get("tg_offset", 0), timeout=0)
     except Exception as e:  # noqa: BLE001
@@ -1088,6 +1088,8 @@ def incoming(state):
             res["list"] = True
         if re.search(r"^/?(журнал|journal)\b", text):
             res["journal"] = True
+        if re.search(r"^/?(выгрузить|экспорт|телеметрия|логи?|export|telemetry)\b", text):
+            res["export"] = True
         for m3 in re.finditer(r"(купил|докупил|продал|bought|sold)\s+(\d{1,6})(?:\s*(?:шт\.?|па[её]в|пая|пай|units?|pcs))?"
                               r"(?:\s*(?:по|за|at|@|for)\s*" + PRICE_RE + ")?", text):
             px_ = num(m3.group(3)) if m3.group(3) else None
@@ -1119,6 +1121,61 @@ def save_state(s):
     os.makedirs(os.path.dirname(STATE_FILE) or ".", exist_ok=True)
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(s, f, ensure_ascii=False, indent=1)
+
+
+def export_telemetry(state, c, now, force_push=False):
+    """Сохраняет обезличенную телеметрию (для ветки data в публичном репо, без токенов/chat_id/личных сумм)."""
+    tel = {
+        "updated_at": now.isoformat(),
+        "date": now.date().isoformat(),
+        "phase": c.get("phase"),
+        "market": {
+            "upd": c.get("upd"),
+            "nav0": round(c["nav0"], 4) if c.get("nav0") else None,
+            "d0": c.get("d0"),
+            "expected": c.get("expected"),
+            "calc": round(c["calc"], 4) if c.get("calc") else None,
+            "move": round(c["move"], 5) if c.get("move") is not None else None,
+            "ask": round(c["ask"], 4) if c.get("ask") else None,
+            "bid": round(c["bid"], 4) if c.get("bid") else None,
+            "spread": round(c["spread"], 5) if c.get("spread") is not None else None,
+            "q_kind": c.get("q_kind"),
+            "q_date": c.get("q_date"),
+            "edge_buy": round(c["edge_buy"], 5) if c.get("edge_buy") is not None else None,
+            "edge_sell": round(c["edge_sell"], 5) if c.get("edge_sell") is not None else None,
+            "signal": c.get("signal"),
+            "missing": c.get("missing") or [],
+            "w_src": c.get("w_src"),
+            "w_date": c.get("w_date"),
+        },
+        "spread_slots": state.get("spread_slots") or {},
+        "last_spread": state.get("last_spread"),
+        "last_spread_at": state.get("last_spread_at"),
+        "model_chk": state.get("model_chk") or {},
+        "journal": state.get("journal") or [],
+        "fails": state.get("fails") or {},
+    }
+    base = os.path.dirname(STATE_FILE) or "."
+    os.makedirs(base, exist_ok=True)
+    with open(os.path.join(base, "telemetry.json"), "w", encoding="utf-8") as f:
+        json.dump(tel, f, ensure_ascii=False, indent=2)
+
+    sig_state = json.dumps({
+        "signal": c.get("signal"),
+        "q_kind": c.get("q_kind"),
+        "last_spread_at": state.get("last_spread_at"),
+        "model_chk": state.get("model_chk"),
+        "journal": state.get("journal"),
+    }, sort_keys=True, ensure_ascii=False)
+    today = now.date().isoformat()
+    eod = now.hour == 23 and now.minute >= 45 and state.get("tel_date") != today
+    changed = sig_state != state.get("tel_digest")
+    if force_push or eod or changed:
+        state["tel_digest"] = sig_state
+        if eod:
+            state["tel_date"] = today
+        with open(os.path.join(base, ".push_telemetry"), "w", encoding="utf-8") as f:
+            f.write(now.isoformat())
 
 
 # ---------------------------------------------------------------- main
@@ -1440,7 +1497,11 @@ def run_once():
     if due:
         state["summary_date"] = today
 
+    if inc["export"]:
+        send(state, "📤 Телеметрия выгружается в ветку <code>data</code> на GitHub.")
+
     state["close_cache"] = dict(CLOSE_CACHE)
+    export_telemetry(state, c, now, force_push=bool(inc["export"] or due or MODE == "summary"))
     save_state(state)
     return 0
 

@@ -62,6 +62,33 @@ jobs:
             git push
           fi
 
+      - name: Publish telemetry to data branch
+        if: always()
+        run: |
+          if [ -f state/.push_telemetry ] && [ -f state/telemetry.json ]; then
+            rm -f state/.push_telemetry
+            git config user.name "mp-bot"
+            git config user.email "mp-bot@users.noreply.github.com"
+            git fetch origin data 2>/dev/null || true
+            if ! git show-ref --verify --quiet refs/remotes/origin/data; then
+              empty_tree=$(git hash-object -t tree /dev/null)
+              init_commit=$(git commit-tree "$empty_tree" -m "init data branch")
+              git push origin "$init_commit:refs/heads/data"
+              git fetch origin data
+            fi
+            git worktree add -B data /tmp/data-branch origin/data
+            mkdir -p /tmp/data-branch/history
+            day=$(TZ=Europe/Moscow date +%F)
+            cp state/telemetry.json /tmp/data-branch/telemetry.json
+            cp state/telemetry.json "/tmp/data-branch/history/${day}.json"
+            cd /tmp/data-branch
+            git add telemetry.json "history/${day}.json"
+            if ! git diff --staged --quiet; then
+              git commit -m "telemetry: ${day}"
+              git push origin HEAD:data
+            fi
+          fi
+
       - name: Save bot memory
         if: always()
         uses: actions/cache/save@v4
