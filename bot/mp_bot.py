@@ -22,10 +22,13 @@ import time
 import urllib.parse
 import ssl
 import urllib.request
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-MSK = ZoneInfo("Europe/Moscow")
+try:
+    MSK = ZoneInfo("Europe/Moscow")
+except Exception:
+    MSK = timezone(timedelta(hours=3))
 UK_URL = "https://contrada-capital.ru/products/opif/marketpower"
 ISS = "https://iss.moex.com/iss"
 
@@ -511,29 +514,124 @@ def journal_stats(state):
     return len(done), sum(1 for x in done if x > 0), (sum(done) / len(done) if done else 0.0), sum(done), opened
 
 
+def _j_agg(items):
+    """Сводка по подмножеству закрытых записей журнала."""
+    vals = [e["res"] for e in items]
+    n = len(vals)
+    wins = sum(1 for x in vals if x > 0)
+    avg = sum(vals) / n
+    tot = sum(vals)
+    edges = [e["edge"] for e in items if isinstance(e.get("edge"), (int, float))]
+    avg_edge = sum(edges) / len(edges) if edges else None
+    return {"n": n, "wins": wins, "wr": round(100 * wins / n), "avg": avg, "tot": tot,
+            "min": min(vals), "max": max(vals), "avg_edge": avg_edge}
+
+
+def _j_slot(at_iso):
+    dt = datetime.fromisoformat(at_iso)
+    if dt.weekday() >= 5:
+        return "Выходные"
+    m = dt.hour * 60 + dt.minute
+    if 7 * 60 <= m < BANK_START:
+        return "Утро (до 10:00)"
+    if BANK_START <= m < MAIN_CLOSE:
+        return "День"
+    return "Вечер/ночь"
+
+
+def _j_bucket(edge):
+    if edge is None:
+        return None
+    if edge < 0.02:
+        return "1,5–2%"
+    if edge < 0.03:
+        return "2–3%"
+    return "≥3%"
+
+
 def journal_note(state):
     n, wins, avg, tot, opened = journal_stats(state)
     if not n and not opened:
         return None
     if not n:
         return f"журнал сигналов: закрытых пока нет, ждут стоимости пая: {opened}"
-    return (f"журнал сигналов: закрыто {n}, в плюс {wins}, средний итог {pct(avg)}, сумма {pct(tot)}"
-            + (f", ждут стоимости пая: {opened}" if opened else ""))
+    wr = round(100 * wins / n)
+    j = state.get("journal") or []
+    done = [e for e in j if isinstance(e["res"], float)]
+    sides = []
+    for code, label in (("buy", "покупка"), ("sell", "продажа")):
+        sub = [e for e in done if e["side"] == code]
+        if sub:
+            s = _j_agg(sub)
+            sides.append(f"{label}: {s['n']} ({pct(s['avg'])})")
+    side_txt = f" [{', '.join(sides)}]" if len(sides) > 1 else ""
+    return (f"журнал сигналов: {n} закр. (в плюс {wins}, {wr}%), ср. {pct(avg)}, сумма {pct(tot)}{side_txt}"
+            + (f", ждут пая: {opened}" if opened else ""))
 
 
 def journal_text(state):
-    j = (state.get("journal") or [])[-10:]
+    j = state.get("journal") or []
     if not j:
         return "📒 Журнал сигналов пуст: ни одного сигнала ПОКУПАТЬ/ПРОДАВАТЬ ещё не было."
     lines = []
-    for e in j:
+    for e in j[-10:]:
         word = "ПОКУПАТЬ" if e["side"] == "buy" else "ПРОДАВАТЬ"
         px = e["ask"] if e["side"] == "buy" else e["bid"]
-        res = (pct(e["res"]) if isinstance(e["res"], float) else "ждём стоимость пая" if e["res"] is None else "не дождались")
+        if isinstance(e["res"], float):
+            edge_s = f" (ждали {pct(e['edge'])})" if isinstance(e.get("edge"), (int, float)) else ""
+            res = f"{pct(e['res'])}{edge_s}"
+        else:
+            res = "ждём стоимость пая" if e["res"] is None else "не дождались"
         kind = "" if e["kind"] == "user" else " (по оценке)"
         lines.append(f"• {datetime.fromisoformat(e['at']).strftime('%d.%m %H:%M')} {word} по {rub(px)}{kind} → {res}")
-    note = journal_note(state)
-    return "📒 Журнал сигналов (последние 10):\n" + "\n".join(lines) + (f"\n\n{note}" if note else "")
+
+    out = ["📒 <b>Журнал сигналов (последние 10):</b>", *lines]
+    done = [e for e in j if isinstance(e["res"], float)]
+    opened = sum(1 for e in j if e["res"] is None)
+    expired = sum(1 for e in j if e["res"] == "expired")
+
+    if not done:
+        out.append(f"\nЗакрытых сигналов пока нет (ждут стоимости пая: {opened}).")
+        return "\n".join(out)
+
+    all_s = _j_agg(done)
+    edge_cmp = f" · прогноз ср. {pct(all_s['avg_edge'])}" if all_s["avg_edge"] is not None else ""
+    wait_txt = f" · ждут пая: {opened}" if opened else ""
+    exp_txt = f" · просрочено: {expired}" if expired else ""
+    out.append(
+        f"\n📊 <b>Итого ({all_s['n']} закр.{wait_txt}{exp_txt}):</b>\n"
+        f"• В плюс: {all_s['wins']}/{all_s['n']} ({all_s['wr']}%)\n"
+        f"• Средний: {pct(all_s['avg'])}{edge_cmp} · Сумма: {pct(all_s['tot'])}\n"
+        f"• Разброс: от {pct(all_s['min'])} до {pct(all_s['max'])}"
+    )
+
+    def _fmt_groups(title, groups):
+        rows = []
+        for label, sub in groups:
+            if not sub:
+                continue
+            s = _j_agg(sub)
+            rows.append(f"• {label}: {s['n']} шт., в плюс {s['wr']}%, ср. {pct(s['avg'])}, сумма {pct(s['tot'])}")
+        if rows:
+            out.append(f"\n<b>{title}:</b>\n" + "\n".join(rows))
+
+    _fmt_groups("По сторонам", [
+        ("Покупать", [e for e in done if e["side"] == "buy"]),
+        ("Продавать", [e for e in done if e["side"] == "sell"]),
+    ])
+    _fmt_groups("По времени сигнала", [
+        (slot, [e for e in done if _j_slot(e["at"]) == slot])
+        for slot in ("Вечер/ночь", "Утро (до 10:00)", "Выходные", "День")
+    ])
+    _fmt_groups("По величине перекоса", [
+        (b, [e for e in done if _j_bucket(e.get("edge")) == b])
+        for b in ("1,5–2%", "2–3%", "≥3%")
+    ])
+    _fmt_groups("По источнику цены", [
+        ("Реальные из приложения", [e for e in done if e.get("kind") == "user"]),
+        ("Расчётная оценка", [e for e in done if e.get("kind") != "user"]),
+    ])
+    return "\n".join(out)
 
 
 def spread_slot(now):
