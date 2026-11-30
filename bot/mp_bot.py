@@ -277,7 +277,75 @@ def load_fund():
     w = parse_weights(text)
     if w:
         return navs, w[0], w[1], "сайт УК"
-    return navs, DEF_WEIGHTS, DEF_WEIGHTS_DATE, "сохранённый состав"
+    # страница загрузилась, но таблицы состава нет → особый сигнал (не SourceError, NAV работает)
+    return navs, None, None, "сайт УК: состав не распознан"
+
+
+def _weights_snapshot(weights):
+    """Компактный словарь {тикер: (имя, вес%)} для сравнения."""
+    return {t: (name, round(w, 2)) for t, name, w in weights}
+
+
+def check_weights_changed(state, weights, wdate, now, send_fn):
+    """Сравнивает состав с предыдущим сохранённым; шлёт уведомление при изменении.
+    При weights=None (парсер не справился) — возвращает прошлый или DEF_WEIGHTS.
+    Возвращает (weights, wdate) для дальнейшего расчёта."""
+    today = now.date().isoformat()
+
+    # парсер не нашёл таблицу состава на загруженной странице
+    if weights is None:
+        if state.get("weights_parse_warn") != today:
+            state["weights_parse_warn"] = today
+            prev = state.get("saved_weights")
+            note = (f"Используется сохранённый состав от {state.get('saved_wdate', 'неизвестно')}." if prev
+                    else "Используется встроенный состав по умолчанию.")
+            send_fn(f"⚠️ Сайт УК загрузился, но таблица состава топ-10 не распознана. {note} "
+                    f"Возможно, УК изменила вёрстку страницы.")
+        saved = state.get("saved_weights")
+        if saved:
+            return [(t, n, w) for t, (n, w) in saved.items()], state.get("saved_wdate", DEF_WEIGHTS_DATE)
+        return list(DEF_WEIGHTS), DEF_WEIGHTS_DATE
+
+    snap = _weights_snapshot(weights)
+
+    # предупреждение о устаревшем составе (старше 45 дн.), не чаще раза в 30 дн.
+    try:
+        wdate_parsed = parse_ru_date(wdate)
+        if wdate_parsed:
+            age = (now.date() - wdate_parsed).days
+            last_warn = state.get("weights_stale_warn")
+            days_since = (now.date() - date.fromisoformat(last_warn)).days if last_warn else 999
+            if age >= WEIGHTS_STALE_DAYS and days_since >= WEIGHTS_WARN_EVERY:
+                state["weights_stale_warn"] = today
+                send_fn(f"⚠️ Состав фонда на сайте УК не обновлялся {age} дней (последний раз: {wdate}). "
+                        f"Если УК поменяла позиции, сигналы могут быть неточными.")
+    except Exception:  # noqa: BLE001
+        pass
+
+    # сравнение с предыдущим составом
+    prev = state.get("saved_weights")
+    if prev and snap != prev:
+        prev_tickers, new_tickers = set(prev), set(snap)
+        added = new_tickers - prev_tickers
+        removed = prev_tickers - new_tickers
+        changed_w = {t for t in new_tickers & prev_tickers if abs(snap[t][1] - prev[t][1]) >= 0.3}
+        lines = [f"📋 <b>УК обновила состав фонда</b> (на {wdate}):"]
+        if added:
+            lines.append("Добавлены: " + ", ".join(f"{snap[t][0]} ({snap[t][1]}%)" for t in sorted(added)))
+        if removed:
+            lines.append("Убраны: " + ", ".join(f"{prev[t][0]} ({prev[t][1]}%)" for t in sorted(removed)))
+        if changed_w:
+            lines.append("Изменились веса: " + ", ".join(
+                f"{snap[t][0]}: {prev[t][1]}% → {snap[t][1]}%" for t in sorted(changed_w)))
+        lines.append("\nСигналы теперь считаются по новому составу.")
+        send_fn("\n".join(lines))
+
+    # сохраняем актуальный состав
+    state["saved_weights"] = snap
+    state["saved_wdate"] = wdate
+    state.pop("weights_parse_warn", None)
+    return weights, wdate
+
 
 
 # ---------------------------------------------------------------- MOEX
@@ -1254,6 +1322,10 @@ def run_once():
     try:
         try:
             fund = load_fund()
+            # проверяем изменение состава фонда (None → парсер не справился)
+            w_checked, wdate_checked = check_weights_changed(
+                state, fund[1], fund[2], now, lambda txt: send(state, txt))
+            fund = (fund[0], w_checked, wdate_checked, fund[3])
             state["fund_cache"] = {"at": now.isoformat(), "fund": fund}
         except SourceError as e:
             fc = state.get("fund_cache")
