@@ -984,16 +984,22 @@ def signal_card(c, now, notes=(), word=None, sub=None, color=None):
 
 # ---------------------------------------------------------------- telegram
 def tg(method, **params):
-    data = urllib.parse.urlencode(params).encode()
+    clean = {k: (json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v)
+             for k, v in params.items() if v is not None}
+    data = urllib.parse.urlencode(clean).encode()
     req = urllib.request.Request(f"https://api.telegram.org/bot{TOKEN}/{method}", data=data)
     with urllib.request.urlopen(req, timeout=20) as r:
         return json.loads(r.read().decode())
 
 
-def tg_photo(chat_id, png, caption):
+def tg_photo(chat_id, png, caption, reply_markup=None):
     boundary = "----mplag" + str(int(time.time() * 1000))
     parts = []
-    fields = [("chat_id", str(chat_id))] + ([("caption", caption), ("parse_mode", "HTML")] if caption else [])
+    fields = [("chat_id", str(chat_id))]
+    if caption:
+        fields += [("caption", caption), ("parse_mode", "HTML")]
+    if reply_markup is not None:
+        fields.append(("reply_markup", json.dumps(reply_markup, ensure_ascii=False)))
     for k, v in fields:
         parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
     parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; filename="signal.png"\r\n'
@@ -1005,12 +1011,44 @@ def tg_photo(chat_id, png, caption):
         return json.loads(r.read().decode())
 
 
-def send(state, text):
-    tg("sendMessage", chat_id=state["chat_id"], text=text, parse_mode="HTML", disable_web_page_preview="true")
+def kb_for(kind, sig=None, rounds=None):
+    """Inline-кнопки под сообщениями."""
+    def btn(text, data):
+        return {"text": text, "callback_data": data}
+
+    if kind == "signal" and sig in ("buy", "sell"):
+        act = "Купил" if sig == "buy" else "Продал"
+        rows = [
+            [btn("📊 Статус", "status"), btn("📒 Журнал", "journal")],
+            [btn(f"✅ {act} 1 (проба)", f"{sig}:1"), btn(f"✅ {act} N шт.", f"ask_qty:{sig}")],
+        ]
+        if rounds:
+            rows.append([btn("📋 Сделки", "trades")])
+        return {"inline_keyboard": rows}
+    if kind == "round_close":
+        qty = sum(r["qty"] for r in (rounds or []))
+        label = f"✅ Закрыть ({qty} шт.)" if qty else "✅ Закрыть круг"
+        return {"inline_keyboard": [
+            [btn(label, "close:all"), btn("📊 Статус", "status")],
+            [btn("⏳ Подождать", "wait_round"), btn("📋 Сделки", "trades")],
+        ]}
+    if kind == "trades" and rounds:
+        return {"inline_keyboard": [
+            [btn("✅ Закрыть все круги", "close:all"), btn("↩️ Отменить последний", "undo")],
+            [btn("📊 Статус", "status"), btn("📒 Журнал", "journal")],
+        ]}
+    return {"inline_keyboard": [
+        [btn("📊 Статус", "status"), btn("📒 Журнал", "journal"), btn("📋 Сделки", "trades")],
+    ]}
+
+
+def send(state, text, reply_markup=None):
+    tg("sendMessage", chat_id=state["chat_id"], text=text, parse_mode="HTML",
+       disable_web_page_preview="true", reply_markup=reply_markup)
     print("message sent")
 
 
-def send_signal(state, c, now, text=None, notes=None, **card):
+def send_signal(state, c, now, text=None, notes=None, reply_markup=None, **card):
     text = text or msg_signal(c, now)
     notes = list(notes or [])                    # всё — на карточке, подписи нет
     if c.get("missing"):
@@ -1020,12 +1058,12 @@ def send_signal(state, c, now, text=None, notes=None, **card):
     png = signal_card(c, now, notes, **card)
     if png:
         try:
-            tg_photo(state["chat_id"], png, "")
+            tg_photo(state["chat_id"], png, "", reply_markup=reply_markup)
             print("card sent")
             return
         except Exception as e:  # noqa: BLE001
             print("sendPhoto failed, fallback to text:", e)
-    send(state, text)
+    send(state, text, reply_markup=reply_markup)
 
 
 PRICE_RE = r"(\d{2,4}(?:[.,]\d{1,2})?)"
@@ -1122,8 +1160,10 @@ def quotes_from_photo(file_id):
 
 
 def incoming(state):
-    """chat_id из первого сообщения, «статус», «купить по 154,83», «продать по 153,29», «сброс»."""
-    res = {"asked": False, "buy": None, "sell": None, "quote_off": False, "trades": [], "help": False, "list": False, "journal": False, "export": False, "notes": []}
+    """chat_id из первого сообщения, команды, скриншоты и нажатия inline-кнопок."""
+    res = {"asked": False, "buy": None, "sell": None, "quote_off": False, "trades": [],
+           "help": False, "list": False, "journal": False, "export": False,
+           "undo": False, "close_all": False, "wait_round": False, "ask_qty": None, "notes": []}
     try:
         upd = tg("getUpdates", offset=state.get("tg_offset", 0), timeout=0)
     except Exception as e:  # noqa: BLE001
@@ -1131,6 +1171,33 @@ def incoming(state):
         return res
     for u in upd.get("result", []):
         state["tg_offset"] = u["update_id"] + 1
+        cb = u.get("callback_query")
+        if cb:
+            chat = ((cb.get("message") or {}).get("chat") or {}).get("id")
+            if chat and chat == state.get("chat_id"):
+                try:
+                    tg("answerCallbackQuery", callback_query_id=cb["id"])
+                except Exception:  # noqa: BLE001
+                    pass
+                data = cb.get("data") or ""
+                if data == "status":
+                    res["asked"] = True
+                elif data == "journal":
+                    res["journal"] = True
+                elif data == "trades":
+                    res["list"] = True
+                elif data == "undo":
+                    res["undo"] = True
+                elif data == "close:all":
+                    res["close_all"] = True
+                elif data == "wait_round":
+                    res["wait_round"] = True
+                elif data in ("buy:1", "sell:1"):
+                    res["trades"].append((data.split(":")[0], 1, None))
+                elif data in ("ask_qty:buy", "ask_qty:sell"):
+                    res["ask_qty"] = data.split(":")[1]
+            continue
+
         m = u.get("message") or {}
         chat = (m.get("chat") or {}).get("id")
         if not chat:
@@ -1158,6 +1225,13 @@ def incoming(state):
             res["journal"] = True
         if re.search(r"^/?(выгрузить|экспорт|телеметрия|логи?|export|telemetry)\b", text):
             res["export"] = True
+        if re.search(r"^/?(отмена|отменить|undo|cancel)\b", text):
+            res["undo"] = True
+            continue
+        if state.get("await_qty") and re.fullmatch(r"\d{1,6}(?:\s*(?:шт\.?|па[её]в|пая|пай))?", text):
+            q_num = int(re.match(r"(\d+)", text).group(1))
+            res["trades"].append((state.pop("await_qty"), q_num, None))
+            continue
         for m3 in re.finditer(r"(купил|докупил|продал|bought|sold)\s+(\d{1,6})(?:\s*(?:шт\.?|па[её]в|пая|пай|units?|pcs))?"
                               r"(?:\s*(?:по|за|at|@|for)\s*" + PRICE_RE + ")?", text):
             px_ = num(m3.group(3)) if m3.group(3) else None
@@ -1474,12 +1548,35 @@ def run_once():
 
     # ---- сделки и круги
     rounds = state.setdefault("rounds", [])
+    if inc["undo"]:
+        if state.pop("await_qty", None):
+            send(state, "↩️ Ввод количества отменён.")
+        elif rounds:
+            r = rounds.pop()
+            act = "купил" if r["side"] == "long" else "продал"
+            send(state, f"↩️ Отменил последнюю открытую запись: {act} {r['qty']} шт. по {rub(r['price'])}.")
+        else:
+            send(state, "↩️ Нечего отменять: открытых кругов нет.")
+    if inc["wait_round"] and rounds:
+        until = (now + timedelta(hours=1)).isoformat()
+        for r in rounds:
+            r["snooze_until"] = until
+            r["reminded"] = False
+        send(state, "⏳ Ок, напомню про закрытие круга через 1 час (или нажми «Статус»).")
+    if inc["ask_qty"]:
+        state["await_qty"] = inc["ask_qty"]
+        act = "покупки" if inc["ask_qty"] == "buy" else "продажи"
+        send(state, f"Сколько паёв для {act}? Напиши число (например: <code>100</code>) или <code>отмена</code>.")
+    if inc["close_all"] and rounds:
+        for r in list(rounds):
+            inc["trades"].append(("sell" if r["side"] == "long" else "buy", r["qty"], None))
+
     for side, qty, price in inc["trades"]:
         if qty <= 0:
             continue
         price = price or (c["ask"] if side == "buy" else c["bid"])
         closing = "short" if side == "buy" else "long"
-        remaining, profit, closed_cost = qty, 0.0, 0.0
+        remaining, profit, closed_cost, closed_qty, first_at = qty, 0.0, 0.0, 0, None
         for r in [r for r in rounds if r["side"] == closing]:
             if remaining <= 0:
                 break
@@ -1487,39 +1584,87 @@ def run_once():
             gain = m * (r["price"] - price) if closing == "short" else m * (price - r["price"])
             profit += gain
             closed_cost += m * r["price"]
+            closed_qty += m
+            if not first_at:
+                first_at = r.get("at")
             r["qty"] -= m
             remaining -= m
         rounds[:] = [r for r in rounds if r["qty"] > 0]
         lines = []
         if closed_cost:
+            hold_h = ((now - datetime.fromisoformat(first_at)).total_seconds() / 3600) if first_at else 0.0
             state["realized"] = round(state.get("realized", 0.0) + profit, 2)
-            state.setdefault("closed", []).append({"at": now.isoformat(), "profit": round(profit, 2),
-                                                    "pct": round(profit / closed_cost, 5)})
+            state.setdefault("closed", []).append({
+                "at": now.isoformat(), "side": closing, "qty": closed_qty,
+                "in_px": round(closed_cost / closed_qty, 4), "out_px": round(price, 4),
+                "profit": round(profit, 2), "pct": round(profit / closed_cost, 5), "hold_h": round(hold_h, 1),
+            })
             state["closed"] = state["closed"][-50:]
-            lines.append(f"✅ Круг закрыт: {money(profit)} ({pct(profit / closed_cost)}). "
+            lines.append(f"✅ Круг закрыт ({closed_qty} шт.): {money(profit)} ({pct(profit / closed_cost)}). "
                          f"Итого по всем кругам: {money(state['realized'])}.")
         if remaining > 0:
             rounds.append({"side": "long" if side == "buy" else "short", "qty": remaining, "price": price,
                            "date": c["expected"], "at": now.isoformat(), "reminded": False})
             act = "купил" if side == "buy" else "продал"
             nxt = "продать" if side == "buy" else "откупить"
-            lines.append(f"📝 Записал: {act} {remaining} шт. по {rub(price)}. Напомню {nxt}, когда Совкомбанк обновит цену.")
-        send(state, "\n".join(lines))
+            lines.append(f"📝 Записал: {act} {remaining} шт. по {rub(price)} ({rub(remaining * price)}). "
+                         f"Напомню {nxt}, когда Совкомбанк обновит цену.")
+            if remaining == 1 and not closed_cost and ok(c.get("calc")):
+                sp = c.get("spread") or SPREAD
+                fair_exit = c["calc"] * (1 - sp) if side == "buy" else c["calc"] * (1 + sp)
+                rem_edge = (fair_exit / price - 1) if side == "buy" else (price / fair_exit - 1)
+                verdict = (f"✅ выше {thr_txt()} — можно добирать основной объём."
+                           if rem_edge >= THRESHOLD else f"⚠️ ниже {thr_txt()} — основной объём лучше не брать.")
+                lines.append(f"🔍 Проба (1 пай): до расчётной ({rub(c['calc'])} ± спред) остаётся {pct(rem_edge)} → {verdict}")
+        send(state, "\n".join(lines), reply_markup=kb_for("trades", rounds=rounds) if rounds else kb_for("summary"))
     journal_resolve(state, fund[0], now)
     if inc["journal"]:
-        send(state, journal_text(state))
+        send(state, journal_text(state), reply_markup=kb_for("summary"))
     if inc["list"]:
+        sp = c.get("spread") or SPREAD
         if rounds:
-            body = "\n".join(f"• {'купил' if r['side'] == 'long' else 'продал'} {r['qty']} шт. по {rub(r['price'])} "
-                             f"({datetime.fromisoformat(r['at']).strftime('%d.%m %H:%M')})" for r in rounds)
+            r_lines = []
+            for r in rounds:
+                age_h = (now - datetime.fromisoformat(r["at"])).total_seconds() / 3600
+                if r["side"] == "long":
+                    pnl_b = r["qty"] * (c["bid"] - r["price"])
+                    pnl_c = r["qty"] * (c["calc"] * (1 - sp) - r["price"])
+                    act_w = "купил"
+                else:
+                    pnl_b = r["qty"] * (r["price"] - c["ask"])
+                    pnl_c = r["qty"] * (r["price"] - c["calc"] * (1 + sp))
+                    act_w = "продал"
+                cost = r["qty"] * r["price"]
+                r_lines.append(
+                    f"• {act_w} {r['qty']} шт. по {rub(r['price'])} ({rub(cost)}, {age_h:.1f} ч)\n"
+                    f"  банк: {money(pnl_b)} ({pct(pnl_b / cost)}) · расчёт: {money(pnl_c)} ({pct(pnl_c / cost)})"
+                )
+            body = "\n".join(r_lines)
         else:
             body = "открытых кругов нет"
-        send(state, f"📒 Открытые круги:\n{body}\n\nЗакрыто кругов: {len(state.get('closed', []))}, "
-                    f"итого: {money(state.get('realized', 0))}")
+        cl = state.get("closed") or []
+        cl_txt = f"Закрыто кругов: {len(cl)}, итого: {money(state.get('realized', 0))}"
+        if cl:
+            wins = sum(1 for x in cl if x.get("profit", 0) > 0)
+            avg_p = sum(x.get("pct", 0) for x in cl) / len(cl)
+            cl_txt += f" (в плюс {wins}/{len(cl)}, ср. {pct(avg_p)})"
+            last5 = []
+            for x in cl[-5:]:
+                dt_s = datetime.fromisoformat(x["at"]).strftime("%d.%m")
+                if "qty" in x and "in_px" in x:
+                    sw = "лонг" if x.get("side") == "long" else "шорт"
+                    last5.append(f"• {dt_s} {sw} {x['qty']} шт.: {rub(x['in_px'])} → {rub(x['out_px'])} = {money(x['profit'])} ({pct(x['pct'])})")
+                else:
+                    last5.append(f"• {dt_s}: {money(x['profit'])} ({pct(x['pct'])})")
+            cl_txt += "\n\nПоследние закрытые:\n" + "\n".join(last5)
+        send(state, f"📒 <b>Открытые круги:</b>\n{body}\n\n{cl_txt}", reply_markup=kb_for("trades", rounds=rounds))
 
     # ---- напоминание закрыть круг: банк снова обновляет цену (наступила сессия после сделки)
     if c["phase"] == "live":
         for r in rounds:
+            snooze = r.get("snooze_until")
+            if snooze and now < datetime.fromisoformat(snooze):
+                continue
             if r.get("reminded") or now < next_live_start(datetime.fromisoformat(r["at"])) + timedelta(minutes=20):
                 continue
             if r["side"] == "long":
@@ -1529,8 +1674,10 @@ def run_once():
                 gain = r["qty"] * (r["price"] - c["ask"])
                 word, color, act = "ОТКУПИТЬ", "buy", f"откупить {r['qty']} шт."
             gtxt = money(gain)
-            send_signal(state, c, now, f"Закрыть круг: {act}", notes=[f"закрыть круг: {act}, ожидаемо {gtxt}",
-                                                                      "проверь, что цена в приложении обновилась"],
+            send_signal(state, c, now, f"Закрыть круг: {act}",
+                        notes=[f"закрыть круг: {act}, ожидаемо {gtxt}",
+                               f"вход по {rub(r['price'])} · проверь обновление цены в приложении"],
+                        reply_markup=kb_for("round_close", rounds=[r]),
                         word=word, color=color, sub=f"закрыть круг · {gtxt}")
             r["reminded"] = True
 
@@ -1553,19 +1700,23 @@ def run_once():
     held_min = (now - datetime.fromisoformat(since)).total_seconds() / 60
     steady = (not fast_window(now)) or held_min >= DEBOUNCE_MIN or asked
     if c["signal"] != "none" and steady and (c["signal"] != last or hours >= REPEAT_HOURS or asked):
-        send_signal(state, c, now)
+        send_signal(state, c, now, reply_markup=kb_for("signal", c["signal"], rounds))
         state["signal_at"] = now.isoformat()
         signal_sent = True
         journal_add(state, c, now)
     elif c["signal"] == "none" and last != "none":
-        send_signal(state, c, now, f"⬜ <b>ДЕРЖАТЬ</b>: сигнал «{'Покупать' if last == 'buy' else 'Продавать'}» больше не действует · {thr_txt()}.\n\n{msg_body(c, now)}")
+        send_signal(state, c, now,
+                    f"⬜ <b>ДЕРЖАТЬ</b>: сигнал «{'Покупать' if last == 'buy' else 'Продавать'}» больше не действует · {thr_txt()}.\n\n{msg_body(c, now)}",
+                    reply_markup=kb_for("summary"))
     if c["signal"] == "none" or steady:
         state["signal"] = c["signal"]
 
     # ---- сводка
     due = now.hour >= SUMMARY_HOUR and state.get("summary_date") != today
     if (MODE == "summary" or asked or due) and not (signal_sent and not due):
-        send_signal(state, c, now, msg_summary(c, now), notes=[x for x in (acc_note, journal_note(state)) if x] or None)
+        send_signal(state, c, now, msg_summary(c, now),
+                    notes=[x for x in (acc_note, journal_note(state)) if x] or None,
+                    reply_markup=kb_for("summary"))
     if due:
         state["summary_date"] = today
 
