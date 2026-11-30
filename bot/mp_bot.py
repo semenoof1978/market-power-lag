@@ -329,16 +329,17 @@ def check_weights_changed(state, weights, wdate, now, send_fn):
         added = new_tickers - prev_tickers
         removed = prev_tickers - new_tickers
         changed_w = {t for t in new_tickers & prev_tickers if abs(snap[t][1] - prev[t][1]) >= 0.3}
-        lines = [f"📋 <b>УК обновила состав фонда</b> (на {wdate}):"]
-        if added:
-            lines.append("Добавлены: " + ", ".join(f"{snap[t][0]} ({snap[t][1]}%)" for t in sorted(added)))
-        if removed:
-            lines.append("Убраны: " + ", ".join(f"{prev[t][0]} ({prev[t][1]}%)" for t in sorted(removed)))
-        if changed_w:
-            lines.append("Изменились веса: " + ", ".join(
-                f"{snap[t][0]}: {prev[t][1]}% → {snap[t][1]}%" for t in sorted(changed_w)))
-        lines.append("\nСигналы теперь считаются по новому составу.")
-        send_fn("\n".join(lines))
+        if added or removed or changed_w:
+            lines = [f"📋 <b>УК обновила состав фонда</b> (на {wdate}):"]
+            if added:
+                lines.append("Добавлены: " + ", ".join(f"{snap[t][0]} ({snap[t][1]}%)" for t in sorted(added)))
+            if removed:
+                lines.append("Убраны: " + ", ".join(f"{prev[t][0]} ({prev[t][1]}%)" for t in sorted(removed)))
+            if changed_w:
+                lines.append("Изменились веса: " + ", ".join(
+                    f"{snap[t][0]}: {prev[t][1]}% → {snap[t][1]}%" for t in sorted(changed_w)))
+            lines.append("\nСигналы теперь считаются по новому составу.")
+            send_fn("\n".join(lines))
 
     # сохраняем актуальный состав
     state["saved_weights"] = snap
