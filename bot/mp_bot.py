@@ -1022,34 +1022,26 @@ MAIN_KB = {
 
 
 def kb_for(kind, sig=None, rounds=None):
-    """Inline-кнопки под сообщениями."""
+    """Контекстные inline-кнопки действий (без дублирования нижней клавиатуры)."""
     def btn(text, data):
         return {"text": text, "callback_data": data}
 
     if kind == "signal" and sig in ("buy", "sell"):
         act = "Купил" if sig == "buy" else "Продал"
-        rows = [
-            [btn("📊 Статус", "status"), btn("📒 Журнал", "journal")],
+        return {"inline_keyboard": [
             [btn(f"✅ {act} 1 (проба)", f"{sig}:1"), btn(f"✅ {act} N шт.", f"ask_qty:{sig}")],
-        ]
-        if rounds:
-            rows.append([btn("📋 Сделки", "trades")])
-        return {"inline_keyboard": rows}
+        ]}
     if kind == "round_close":
         qty = sum(r["qty"] for r in (rounds or []))
         label = f"✅ Закрыть ({qty} шт.)" if qty else "✅ Закрыть круг"
         return {"inline_keyboard": [
-            [btn(label, "close:all"), btn("📊 Статус", "status")],
-            [btn("⏳ Подождать", "wait_round"), btn("📋 Сделки", "trades")],
+            [btn(label, "close:all"), btn("⏳ Подождать", "wait_round")],
         ]}
     if kind == "trades" and rounds:
         return {"inline_keyboard": [
             [btn("✅ Закрыть все круги", "close:all"), btn("↩️ Отменить последний", "undo")],
-            [btn("📊 Статус", "status"), btn("📒 Журнал", "journal")],
         ]}
-    return {"inline_keyboard": [
-        [btn("📊 Статус", "status"), btn("📒 Журнал", "journal"), btn("📋 Сделки", "trades")],
-    ]}
+    return None
 
 
 def send(state, text, reply_markup=None):
