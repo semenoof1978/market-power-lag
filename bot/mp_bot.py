@@ -1012,6 +1012,15 @@ def tg_photo(chat_id, png, caption, reply_markup=None):
         return json.loads(r.read().decode())
 
 
+MAIN_KB = {
+    "keyboard": [
+        [{"text": "📊 Статус"}, {"text": "📒 Журнал"}],
+        [{"text": "📋 Сделки"}, {"text": "❓ Помощь"}],
+    ],
+    "resize_keyboard": True,
+}
+
+
 def kb_for(kind, sig=None, rounds=None):
     """Inline-кнопки под сообщениями."""
     def btn(text, data):
@@ -1166,7 +1175,8 @@ def incoming(state):
            "help": False, "list": False, "journal": False, "export": False,
            "undo": False, "close_all": False, "wait_round": False, "ask_qty": None, "notes": []}
     try:
-        upd = tg("getUpdates", offset=state.get("tg_offset", 0), timeout=0)
+        upd = tg("getUpdates", offset=state.get("tg_offset", 0), timeout=0,
+                 allowed_updates=["message", "callback_query"])
     except Exception as e:  # noqa: BLE001
         print("getUpdates failed:", e)
         return res
@@ -1174,8 +1184,10 @@ def incoming(state):
         state["tg_offset"] = u["update_id"] + 1
         cb = u.get("callback_query")
         if cb:
-            chat = ((cb.get("message") or {}).get("chat") or {}).get("id")
-            if chat and chat == state.get("chat_id"):
+            chat = ((cb.get("message") or {}).get("chat") or {}).get("id") or (cb.get("from") or {}).get("id")
+            if os.environ.get("DEBUG"):
+                print("CB:", chat, cb.get("data"))
+            if chat and str(chat) == str(state.get("chat_id")):
                 try:
                     tg("answerCallbackQuery", callback_query_id=cb["id"])
                 except Exception:  # noqa: BLE001
@@ -1220,13 +1232,13 @@ def incoming(state):
             res["asked"] = True
         if re.search(r"помощь|help|команды|commands|/help", text):
             res["help"] = True
-        if re.search(r"^/?(сделки|trades)\b", text):
+        if re.search(r"(?:^|\s)/?(сделки|trades)\b", text):
             res["list"] = True
-        if re.search(r"^/?(журнал|journal)\b", text):
+        if re.search(r"(?:^|\s)/?(журнал|journal)\b", text):
             res["journal"] = True
-        if re.search(r"^/?(выгрузить|экспорт|телеметрия|логи?|export|telemetry)\b", text):
+        if re.search(r"(?:^|\s)/?(выгрузить|экспорт|телеметрия|логи?|export|telemetry)\b", text):
             res["export"] = True
-        if re.search(r"^/?(отмена|отменить|undo|cancel)\b", text):
+        if re.search(r"(?:^|\s)/?(отмена|отменить|undo|cancel)\b", text):
             res["undo"] = True
             continue
         if state.get("await_qty") and re.fullmatch(r"\d{1,6}(?:\s*(?:шт\.?|па[её]в|пая|пай))?", text):
@@ -1379,7 +1391,11 @@ def run_once():
                     "Именно так работали твои сделки 09.04, 06.08 и 16.10.2025.")
     state["v2_notice"] = state["v3_notice"] = state["v4_notice"] = state["v5_notice"] = True
     if inc["help"]:
-        send(state, HELP_TEXT)
+        send(state, HELP_TEXT, reply_markup=MAIN_KB)
+        state["kb_sent"] = True
+    elif not state.get("kb_sent"):
+        send(state, "⌨️ Добавил постоянные кнопки внизу экрана для быстрого вызова команд.", reply_markup=MAIN_KB)
+        state["kb_sent"] = True
     if inc["quote_off"]:
         state.pop("quote", None)
         send(state, "Ок, цены снова оцениваю сам.")
